@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Copilot LLM Log Viewer</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <h1>Copilot &rarr; LLM Log Viewer</h1>
+    <div class="controls">
+      <button id="loadSampleBtn" class="btn">Load sample_log1.json</button>
+      <label class="btn file-btn">
+        Open log file&hellip;
+        <input type="file" id="fileInput" accept=".json,.log,.txt" hidden />
+      </label>
+      <input type="text" id="searchInput" placeholder="Search message content&hellip;" />
+    </div>
+  </header>
+
+  <div id="dropZone" class="drop-zone">Drag &amp; drop a Copilot debug log file here</div>
+
+  <section class="legend" id="legend">
+    <button class="chip chip-system active" data-category="system">System <span class="count" id="count-system">0</span></button>
+    <button class="chip chip-injected active" data-category="injected">Copilot-injected <span class="count" id="count-injected">0</span></button>
+    <button class="chip chip-user active" data-category="user">User <span class="count" id="count-user">0</span></button>
+    <button class="chip chip-assistant active" data-category="assistant">Assistant <span class="count" id="count-assistant">0</span></button>
+    <button class="chip chip-tool active" data-category="tool">Tool result <span class="count" id="count-tool">0</span></button>
+    <span class="spacer"></span>
+    <button id="expandAllBtn" class="btn small">Expand all</button>
+    <button id="collapseAllBtn" class="btn small">Collapse all</button>
+  </section>
+
+  <main id="app">
+    <p class="empty-state">No log loaded yet. Load the sample log or open / drop a file to begin.</p>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
