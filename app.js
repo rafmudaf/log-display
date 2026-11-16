@@ -397,7 +397,7 @@ function applyFilters() {
   activeList.forEach((cat, i) => { colIndexOf[cat] = i + 1; });
 
   document.querySelectorAll('.category-columns').forEach(grid => {
-    grid.style.gridTemplateColumns = `repeat(${activeList.length || 1}, minmax(220px, 1fr))`;
+    grid.style.gridTemplateColumns = `repeat(${activeList.length || 1}, max-content)`;
   });
 
   document.querySelectorAll('[data-category]').forEach(el => {

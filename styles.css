@@ -142,7 +142,7 @@ body {
 
 .category-columns {
   display: grid;
-  grid-template-columns: repeat(5, minmax(220px, 1fr));
+  grid-template-columns: repeat(5, max-content);
   gap: 8px 12px;
   padding: 12px;
   align-items: start;
@@ -180,6 +180,8 @@ body {
   background: var(--panel);
   overflow: hidden;
   min-width: 0;
+  max-width: 480px;
+  justify-self: start;
 }
 .msg-card.cat-system { border-left-color: var(--system); }
 .msg-card.cat-injected { border-left-color: var(--injected); }
@@ -245,6 +247,7 @@ body {
   border: 1px solid var(--border);
   border-radius: 6px;
   overflow: hidden;
+  flex-shrink: 0;
 }
 .content-section.untagged { border-style: dashed; }
 .content-section:nth-of-type(even) { background: rgba(255, 255, 255, 0.03); }
