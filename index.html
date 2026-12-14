@@ -3,27 +3,35 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Copilot LLM Log Viewer</title>
+<title>LLM Chat Log Viewer</title>
 <link rel="stylesheet" href="styles.css" />
+<!-- Google tag (gtag.js): page views only; log contents never leave the browser -->
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-Y3WVR9W0QK"></script>
+<script>
+  window.dataLayer = window.dataLayer || [];
+  function gtag(){dataLayer.push(arguments);}
+  gtag('js', new Date());
+  gtag('config', 'G-Y3WVR9W0QK');
+</script>
 </head>
 <body>
   <header class="topbar">
-    <h1>Copilot &rarr; LLM Log Viewer</h1>
+    <h1>LLM Chat Log Viewer</h1>
     <div class="controls">
-      <button id="loadSampleBtn" class="btn">Load sample_log1.json</button>
+      <button id="loadSampleBtn" class="btn">Load sample</button>
       <label class="btn file-btn">
         Open log file&hellip;
-        <input type="file" id="fileInput" accept=".json,.log,.txt" hidden />
+        <input type="file" id="fileInput" accept=".json,.jsonl,.ndjson,.log,.txt" hidden />
       </label>
       <input type="text" id="searchInput" placeholder="Search message content&hellip;" />
     </div>
   </header>
 
-  <div id="dropZone" class="drop-zone">Drag &amp; drop a Copilot debug log file here</div>
+  <div id="dropZone" class="drop-zone">Drag &amp; drop a chat log here (OpenAI / Anthropic JSON or JSONL, or a VS Code Copilot debug log). Files are read locally in your browser and never uploaded (Google Analytics tracks page views only).</div>
 
   <section class="legend" id="legend">
     <button class="chip chip-system active" data-category="system">System <span class="count" id="count-system">0</span></button>
-    <button class="chip chip-injected active" data-category="injected">Copilot-injected <span class="count" id="count-injected">0</span></button>
+    <button class="chip chip-injected active" data-category="injected">Injected context <span class="count" id="count-injected">0</span></button>
     <button class="chip chip-user active" data-category="user">User <span class="count" id="count-user">0</span></button>
     <button class="chip chip-assistant active" data-category="assistant">Assistant <span class="count" id="count-assistant">0</span></button>
     <button class="chip chip-tool active" data-category="tool">Tool result <span class="count" id="count-tool">0</span></button>
@@ -33,7 +41,7 @@
   </section>
 
   <main id="app">
-    <p class="empty-state">No log loaded yet. Load the sample log or open / drop a file to begin.</p>
+    <p class="empty-state">No log loaded yet. Load the sample or open / drop a file to begin.</p>
   </main>
 
   <script src="app.js"></script>

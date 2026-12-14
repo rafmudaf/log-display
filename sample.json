@@ -1,0 +1,49 @@
+[
+  {
+    "model": "example-model",
+    "temperature": 0.2,
+    "tools": [
+      { "type": "function", "function": { "name": "read_file", "parameters": { "type": "object" } } }
+    ],
+    "messages": [
+      { "role": "system", "content": "You are a helpful coding assistant." },
+      {
+        "role": "user",
+        "content": "<environment_info>\nOS: Linux\nShell: bash\n</environment_info>\n<userRequest>\nWhat does main.py do?\n</userRequest>"
+      },
+      {
+        "role": "assistant",
+        "content": "Let me read the file first.",
+        "tool_calls": [
+          { "id": "call_1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\": \"main.py\"}" } }
+        ]
+      },
+      { "role": "tool", "tool_call_id": "call_1", "content": "print('hello world')" },
+      { "role": "assistant", "content": "main.py prints \"hello world\"." }
+    ]
+  },
+  {
+    "model": "example-anthropic-model",
+    "system": "You are a helpful assistant.",
+    "tools": [
+      { "name": "get_weather", "input_schema": { "type": "object" } }
+    ],
+    "messages": [
+      { "role": "user", "content": [{ "type": "text", "text": "What's the weather in Paris?" }] },
+      {
+        "role": "assistant",
+        "content": [
+          { "type": "text", "text": "I'll look that up." },
+          { "type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": { "city": "Paris" } }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          { "type": "tool_result", "tool_use_id": "toolu_1", "content": "18°C, partly cloudy" }
+        ]
+      },
+      { "role": "assistant", "content": [{ "type": "text", "text": "It's 18°C and partly cloudy in Paris." }] }
+    ]
+  }
+]

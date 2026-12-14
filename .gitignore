@@ -1,0 +1,4 @@
+# Real logs can contain private prompts and paths; never publish them.
+*.log
+local-*
+.DS_Store

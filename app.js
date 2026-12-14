@@ -1,7 +1,8 @@
-// Copilot -> LLM debug log viewer
-// Parses "Received request: POST to /v1/chat/completions with body {...}" blocks
-// out of a raw VS Code Copilot developer log and classifies each chat message as
-// System / Copilot-injected context / User / Assistant / Tool result.
+// LLM chat log viewer
+// Loads chat requests from OpenAI-style or Anthropic-style JSON (single body,
+// array, or JSON Lines) or from raw VS Code Copilot developer logs
+// ("Received request: POST to /v1/chat/completions with body {...}") and classifies
+// each message as System / Injected context / User / Assistant / Tool result.
 
 const INJECTED_TAGS = [
   'environment_info', 'workspace_info', 'editorContext', 'userMemory',
@@ -16,13 +17,15 @@ const TRUNCATION_MARKER = '<Truncated in logs>';
 const TIMESTAMP_RE = /\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s*\[(DEBUG|INFO|WARN|ERROR)\]/g;
 const REQUEST_MARKER_RE = /Received request:\s*POST to \/v1\/chat\/completions with body\s*/g;
 
+const SAMPLE_URL = 'sample.json';
+
 const state = {
   requests: [],
   activeCategories: new Set(['system', 'injected', 'user', 'assistant', 'tool']),
   search: ''
 };
 
-// ---------- Parsing ----------
+// ---------- Log text helpers ----------
 
 function findLastTimestampBefore(text, index) {
   TIMESTAMP_RE.lastIndex = 0;
@@ -56,11 +59,99 @@ function extractBalancedJson(text, startIndex) {
   return null;
 }
 
-function parseLogText(raw) {
+// ---------- Normalization ----------
+// Converts OpenAI chat, Anthropic messages, and Copilot payloads into one
+// OpenAI-style message list: { role, content: string, tool_calls?, tool_call_id? }.
+
+function blockToText(part) {
+  if (typeof part === 'string') return part;
+  if (!part || typeof part !== 'object') return '';
+  switch (part.type) {
+    case 'text':
+    case 'input_text':
+    case 'output_text':
+      return part.text || '';
+    case 'image':
+    case 'image_url':
+    case 'input_image':
+      return '[image]';
+    case 'thinking':
+      return part.thinking ? '[thinking] ' + part.thinking : '';
+    case 'tool_result':
+      return contentToText(part.content);
+    default:
+      return typeof part.text === 'string' ? part.text : JSON.stringify(part);
+  }
+}
+
+function contentToText(content) {
+  if (content == null) return '';
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map(blockToText).filter(Boolean).join('\n');
+  return blockToText(content);
+}
+
+function normalizeMessage(msg) {
+  const role = msg.role || 'other';
+  if (!Array.isArray(msg.content)) {
+    return [{ ...msg, role, content: contentToText(msg.content) }];
+  }
+  const blocks = msg.content;
+  const toolUses = blocks.filter(b => b && b.type === 'tool_use');
+  const toolResults = blocks.filter(b => b && b.type === 'tool_result');
+  const others = blocks.filter(b => b && b.type !== 'tool_use' && b.type !== 'tool_result');
+  const text = contentToText(others);
+  const out = [];
+
+  toolResults.forEach(b => out.push({
+    role: 'tool',
+    content: contentToText(b.content),
+    tool_call_id: b.tool_use_id || null
+  }));
+  if (text || toolUses.length || !toolResults.length) {
+    const entry = { ...msg, role, content: text };
+    if (toolUses.length) {
+      entry.tool_calls = (msg.tool_calls || []).concat(toolUses.map(b => ({
+        id: b.id,
+        type: 'function',
+        function: { name: b.name, arguments: JSON.stringify(b.input ?? {}) }
+      })));
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+function normalizeMessages(body) {
+  const messages = [];
+  const system = body.system != null ? body.system : body.instructions;
+  const systemText = contentToText(system);
+  if (systemText) messages.push({ role: 'system', content: systemText });
+  for (const m of body.messages || []) {
+    if (m && typeof m === 'object') messages.push(...normalizeMessage(m));
+  }
+  return messages;
+}
+
+function buildRequest(index, body, timestamp) {
+  const rawMessages = normalizeMessages(body);
+  return {
+    index,
+    timestamp: timestamp || body.timestamp || null,
+    model: body.model,
+    temperature: body.temperature,
+    toolCount: Array.isArray(body.tools) ? body.tools.length : 0,
+    rawMessageCount: rawMessages.length,
+    messages: rawMessages.flatMap((m, i) => classifyMessage(m, i))
+  };
+}
+
+// ---------- Parsing ----------
+
+function parseCopilotLog(raw) {
   const requests = [];
   REQUEST_MARKER_RE.lastIndex = 0;
   let match;
-  let idx = 0;
   while ((match = REQUEST_MARKER_RE.exec(raw)) !== null) {
     const searchFrom = match.index + match[0].length;
     const braceStart = raw.indexOf('{', searchFrom);
@@ -74,19 +165,55 @@ function parseLogText(raw) {
       console.warn('Failed to parse a request body as JSON', e);
       continue;
     }
-    const timestamp = findLastTimestampBefore(raw, match.index);
-    idx += 1;
-    requests.push({
-      index: idx,
-      timestamp,
-      model: body.model,
-      temperature: body.temperature,
-      toolCount: Array.isArray(body.tools) ? body.tools.length : 0,
-      rawMessageCount: (body.messages || []).length,
-      messages: (body.messages || []).flatMap((m, i) => classifyMessage(m, i))
-    });
+    requests.push(buildRequest(requests.length + 1, body, findLastTimestampBefore(raw, match.index)));
   }
   return requests;
+}
+
+const WRAPPER_KEYS = ['body', 'request', 'payload', 'data'];
+
+// Walks parsed JSON and collects every chat request body it can find:
+// a { messages } object, a bare array of messages, or arrays/wrappers of those.
+function collectBodies(value, out, depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 4) return;
+  if (Array.isArray(value)) {
+    const isMessageList = value.length > 0 && value.every(v => v && typeof v === 'object' && 'role' in v);
+    if (isMessageList) out.push({ messages: value });
+    else value.forEach(v => collectBodies(v, out, depth + 1));
+    return;
+  }
+  if (Array.isArray(value.messages)) {
+    out.push(value);
+    return;
+  }
+  for (const key of WRAPPER_KEYS) {
+    if (value[key] && typeof value[key] === 'object') {
+      const before = out.length;
+      collectBodies(value[key], out, depth + 1);
+      if (out.length > before) return;
+    }
+  }
+}
+
+function parseGenericJson(raw) {
+  const text = raw.trim();
+  const bodies = [];
+  try {
+    collectBodies(JSON.parse(text), bodies);
+  } catch (e) {
+    // Not a single JSON document; try JSON Lines.
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try { collectBodies(JSON.parse(trimmed), bodies); } catch (err) { /* skip non-JSON line */ }
+    }
+  }
+  return bodies.map((body, i) => buildRequest(i + 1, body, null));
+}
+
+function parseLogText(raw) {
+  const copilot = parseCopilotLog(raw);
+  return copilot.length ? copilot : parseGenericJson(raw);
 }
 
 // ---------- Classification ----------
@@ -99,7 +226,7 @@ const USER_REQUEST_OPEN = '<userRequest>';
 const USER_REQUEST_CLOSE = '</userRequest>';
 
 // Splits a user message into its real "ask" (inside <userRequest>) and the
-// surrounding Copilot-injected context (attachments, memory, instructions, etc.).
+// surrounding injected context (attachments, memory, instructions, etc.).
 function splitUserRequestTag(content) {
   const closeIdx = content.indexOf(USER_REQUEST_CLOSE);
   if (closeIdx === -1) return null;
@@ -295,7 +422,7 @@ function renderTaggedSections(sections, searchTerm) {
 
 const CATEGORY_LABELS = {
   system: 'System',
-  injected: 'Copilot-injected',
+  injected: 'Injected context',
   user: 'User',
   assistant: 'Assistant',
   tool: 'Tool result'
@@ -367,7 +494,7 @@ function renderRequest(req, searchTerm) {
   <div class="request-block">
     <div class="request-header">
       <strong>Request #${req.index}</strong>
-      <span>${req.timestamp || 'unknown time'}</span>
+      ${req.timestamp ? `<span>${escapeHtml(String(req.timestamp))}</span>` : ''}
       <span>model: ${escapeHtml(req.model || 'n/a')}</span>
       <span>${req.rawMessageCount} messages</span>
       <span>${req.toolCount} tools available</span>
@@ -421,7 +548,7 @@ function applyFilters() {
 function render() {
   const app = document.getElementById('app');
   if (!state.requests.length) {
-    app.innerHTML = '<p class="empty-state">No chat completion requests found in this file.</p>';
+    app.innerHTML = '<p class="empty-state">No chat requests found. Supported: OpenAI/Anthropic request JSON (object, array, or JSONL) and VS Code Copilot logs.</p>';
     return;
   }
   app.innerHTML = state.requests.map(req => renderRequest(req, state.search.trim())).join('');
@@ -445,16 +572,16 @@ function loadText(text) {
   render();
 }
 
-async function loadSample() {
+async function loadSample(silent) {
   try {
-    const res = await fetch('sample_log1.json');
+    const res = await fetch(SAMPLE_URL);
     if (!res.ok) throw new Error('fetch failed: ' + res.status);
-    const text = await res.text();
-    loadText(text);
+    loadText(await res.text());
   } catch (e) {
-    alert('Could not fetch sample_log1.json directly (likely blocked by the browser for local files). ' +
-      'Serve this folder with a local web server (e.g. "python3 -m http.server") and reload, ' +
-      'or use "Open log file..." to pick it manually.');
+    if (silent) return;
+    alert('Could not fetch ' + SAMPLE_URL + ' (browsers block fetch for local files). ' +
+      'Serve this folder with a local web server (e.g. "python3 -m http.server") ' +
+      'or use "Open log file..." instead.');
   }
 }
 
@@ -466,7 +593,7 @@ function loadFile(file) {
 
 // ---------- Wiring ----------
 
-document.getElementById('loadSampleBtn').addEventListener('click', loadSample);
+document.getElementById('loadSampleBtn').addEventListener('click', () => loadSample(false));
 
 document.getElementById('fileInput').addEventListener('change', (e) => {
   const file = e.target.files[0];
@@ -518,4 +645,4 @@ dropZone.addEventListener('drop', (e) => {
 });
 
 // Auto-attempt to load the sample on first paint.
-loadSample();
+loadSample(true);
