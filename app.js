@@ -1,7 +1,8 @@
 // LLM chat log viewer
 // Loads chat requests from OpenAI-style or Anthropic-style JSON (single body,
-// array, or JSON Lines) or from raw VS Code Copilot developer logs
-// ("Received request: POST to /v1/chat/completions with body {...}") and classifies
+// array, or JSON Lines), from raw VS Code Copilot developer logs
+// ("Received request: POST to /v1/chat/completions with body {...}"), or from
+// Copilot CLI session event logs (events.jsonl) and classifies
 // each message as System / Injected context / User / Assistant / Tool result.
 
 const INJECTED_TAGS = [
@@ -211,7 +212,158 @@ function parseGenericJson(raw) {
   return bodies.map((body, i) => buildRequest(i + 1, body, null));
 }
 
+// ---------- Copilot CLI session events (events.jsonl) ----------
+// Rebuilds one conversation per agent (main agent and each subagent) from the
+// event stream. A new request starts whenever that agent receives a
+// system.message, i.e. whenever its prompt is (re)built.
+
+const CLI_EVENT_TYPE_RE = /^(session|user|assistant|tool|system|subagent|hook)\./;
+const DATETIME_TAG_RE = /^\s*<current_datetime>[^<]*<\/current_datetime>\s*/;
+const SKILL_CONTEXT_RE = /<skill-context\b[\s\S]*?<\/skill-context>/g;
+
+function parseCliEvent(line) {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const ev = JSON.parse(trimmed);
+    return ev && typeof ev.type === 'string' && CLI_EVENT_TYPE_RE.test(ev.type) && ev.data && typeof ev.data === 'object' ? ev : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function cliToolResultText(data) {
+  const result = data.result;
+  let text = '';
+  if (typeof result === 'string') text = result;
+  else if (result && typeof result === 'object') text = contentToText(result.content);
+  if (data.success === false) {
+    const err = data.error;
+    const message = typeof err === 'string' ? err : (err && err.message) || '';
+    text = '[error] ' + message + (text ? '\n' + text : '');
+  }
+  return text;
+}
+
+function cliUserMessages(data) {
+  const text = (data.transformedContent || data.content || '').replace(DATETIME_TAG_RE, '');
+  const injected = [];
+  const ask = text.replace(SKILL_CONTEXT_RE, (block) => {
+    injected.push({ role: 'user', category: 'injected', content: block });
+    return '';
+  }).trim();
+  return ask ? [...injected, { role: 'user', content: ask }] : injected;
+}
+
+function parseCliEventLog(raw) {
+  const lines = raw.split(/\r?\n/);
+  const first = lines.find(l => l.trim());
+  if (!first || !parseCliEvent(first)) return [];
+
+  const requests = [];
+  const current = new Map();   // agent key -> request being built
+  const pending = new Map();   // agent key -> messages waiting for the request's system message
+  const agentNames = new Map();
+  const toolNames = new Map();
+  let mainToolCount = 0;
+
+  const startRequest = (key, timestamp) => {
+    const req = {
+      index: requests.length + 1,
+      timestamp,
+      model: null,
+      toolCount: key === 'main' ? mainToolCount : 0,
+      label: key === 'main' ? 'main agent' : (agentNames.get(key) || 'subagent') + ' subagent',
+      rawMessages: []
+    };
+    requests.push(req);
+    current.set(key, req);
+    return req;
+  };
+  const addMessages = (key, timestamp, messages) => {
+    const req = current.get(key) || startRequest(key, timestamp);
+    const queued = pending.get(key) || [];
+    pending.delete(key);
+    req.rawMessages.push(...queued, ...messages);
+    return req;
+  };
+  const queue = (key, messages) => {
+    pending.set(key, (pending.get(key) || []).concat(messages));
+  };
+
+  for (const line of lines) {
+    const ev = parseCliEvent(line);
+    if (!ev) continue;
+    const { data } = ev;
+    const key = ev.agentId || 'main';
+    switch (ev.type) {
+      case 'subagent.started':
+        if (ev.agentId) agentNames.set(ev.agentId, data.agentDisplayName || data.agentName);
+        break;
+      case 'session.tool_baseline':
+        if (Array.isArray(data.tools)) {
+          mainToolCount = data.tools.length;
+          const req = current.get('main');
+          if (req) req.toolCount = mainToolCount;
+        }
+        break;
+      case 'session.compaction_complete':
+        if (data.summaryContent) {
+          queue(key, [{ role: 'user', category: 'injected', content: '<conversation-summary>\n' + data.summaryContent + '\n</conversation-summary>' }]);
+        }
+        break;
+      case 'user.message':
+        queue(key, cliUserMessages(data));
+        break;
+      case 'system.message': {
+        const req = startRequest(key, ev.timestamp);
+        req.rawMessages.push({ role: 'system', content: contentToText(data.content) });
+        addMessages(key, ev.timestamp, []);
+        break;
+      }
+      case 'assistant.message': {
+        const toolCalls = (data.toolRequests || []).map(t => {
+          toolNames.set(t.toolCallId, t.name);
+          return { id: t.toolCallId, type: 'function', function: { name: t.name, arguments: JSON.stringify(t.arguments ?? {}) } };
+        });
+        const thinking = data.reasoningText ? '[thinking] ' + data.reasoningText + '\n\n' : '';
+        const msg = { role: 'assistant', content: thinking + (data.content || '') };
+        if (toolCalls.length) msg.tool_calls = toolCalls;
+        const req = addMessages(key, ev.timestamp, [msg]);
+        if (data.model) req.model = data.model;
+        break;
+      }
+      case 'tool.execution_complete':
+        addMessages(key, ev.timestamp, [{
+          role: 'tool',
+          content: cliToolResultText(data),
+          tool_call_id: data.toolCallId,
+          name: toolNames.get(data.toolCallId) || null
+        }]);
+        break;
+      default:
+        break;
+    }
+  }
+
+  for (const key of Array.from(pending.keys())) addMessages(key, null, []);
+
+  return requests
+    .filter(req => req.rawMessages.length)
+    .map((req, i) => ({
+      index: i + 1,
+      timestamp: req.timestamp,
+      model: req.model,
+      toolCount: req.toolCount,
+      label: req.label,
+      rawMessageCount: req.rawMessages.length,
+      messages: req.rawMessages.flatMap((m, p) => classifyMessage(m, p))
+    }));
+}
+
 function parseLogText(raw) {
+  const cli = parseCliEventLog(raw);
+  if (cli.length) return cli;
   const copilot = parseCopilotLog(raw);
   return copilot.length ? copilot : parseGenericJson(raw);
 }
@@ -263,6 +415,9 @@ function classifyMessage(msg, position) {
   const role = msg.role || 'other';
   const content = typeof msg.content === 'string' ? msg.content : '';
 
+  if (msg.category) {
+    return makeEntry(position, role, msg.category, content, {});
+  }
   if (role === 'system') {
     return makeEntry(position, role, 'system', content, { tool_calls: msg.tool_calls || null, tool_call_id: msg.tool_call_id || null });
   }
@@ -270,7 +425,7 @@ function classifyMessage(msg, position) {
     return makeEntry(position, role, 'assistant', content, { tool_calls: msg.tool_calls || null, tool_call_id: msg.tool_call_id || null });
   }
   if (role === 'tool') {
-    return makeEntry(position, role, 'tool', content, { tool_call_id: msg.tool_call_id || null });
+    return makeEntry(position, role, 'tool', content, { tool_call_id: msg.tool_call_id || null, tool_name: msg.name || null });
   }
   if (role === 'user') {
     const hasInjectedTags = INJECTED_TAGS.some(tag => containsTag(content, tag));
@@ -454,6 +609,7 @@ function renderMessage(msg, searchTerm) {
   if (msg.truncated) meta.push('<span class="flag-truncated">truncated</span>');
   if (msg.category === 'user' && msg.hasInjectedTags) meta.push('<span class="flag-truncated">mixed w/ context</span>');
   if (taggedCount >= 2) meta.push(`${taggedCount} sections`);
+  if (msg.tool_name) meta.push(escapeHtml(msg.tool_name));
   if (msg.tool_call_id) meta.push(`tool_call_id: ${escapeHtml(msg.tool_call_id)}`);
   meta.push(`${msg.content.length.toLocaleString()} chars`);
 
@@ -494,10 +650,11 @@ function renderRequest(req, searchTerm) {
   <div class="request-block">
     <div class="request-header">
       <strong>Request #${req.index}</strong>
+      ${req.label ? `<span>${escapeHtml(req.label)}</span>` : ''}
       ${req.timestamp ? `<span>${escapeHtml(String(req.timestamp))}</span>` : ''}
       <span>model: ${escapeHtml(req.model || 'n/a')}</span>
       <span>${req.rawMessageCount} messages</span>
-      <span>${req.toolCount} tools available</span>
+      ${req.toolCount ? `<span>${req.toolCount} tools available</span>` : ''}
     </div>
     <div class="category-columns" style="grid-template-rows: auto repeat(${rowCount}, auto);">
       ${headersHtml}
@@ -548,7 +705,7 @@ function applyFilters() {
 function render() {
   const app = document.getElementById('app');
   if (!state.requests.length) {
-    app.innerHTML = '<p class="empty-state">No chat requests found. Supported: OpenAI/Anthropic request JSON (object, array, or JSONL) and VS Code Copilot logs.</p>';
+    app.innerHTML = '<p class="empty-state">No chat requests found. Supported: OpenAI/Anthropic request JSON (object, array, or JSONL), VS Code Copilot logs, and Copilot CLI events.jsonl.</p>';
     return;
   }
   app.innerHTML = state.requests.map(req => renderRequest(req, state.search.trim())).join('');

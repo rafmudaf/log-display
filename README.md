@@ -10,6 +10,7 @@ Everything runs in your browser. Files you open are read locally and never uploa
 - Anthropic-style request bodies (top-level `system`, content blocks, `tool_use` / `tool_result`)
 - A single body, an array of bodies, a bare array of messages, or JSON Lines (one body per line)
 - Raw VS Code Copilot developer logs (`Received request: POST to /v1/chat/completions with body {...}`)
+- Copilot CLI session event logs (`~/.copilot/session-state/<session-id>/events.jsonl`). The conversation is rebuilt from `user.message`, `system.message`, `assistant.message` (including reasoning text) and `tool.execution_complete` events, with one request per agent (main agent or subagent) each time its system prompt is rebuilt. Compaction summaries and skill context show up as injected context.
 
 See [sample.json](sample.json) for examples.
 
